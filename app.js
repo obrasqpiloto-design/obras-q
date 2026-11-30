@@ -124,6 +124,7 @@ async function cargarObs(forzar) {
   try {
     S.obs = await api('listarObservaciones');
     S.obsT = Date.now();
+    S.tg = null;
     guardarLS('oq.obs', S.obs);
   } catch (e) {
     if (e.offline && S.obs) { toast('Sin conexión: se muestran los últimos datos guardados.'); return S.obs; }
@@ -290,13 +291,19 @@ function estadoBarra(o) {
   if (v === 'rechazada') return { c: 'bad', t: 'Rechazada · Requiere corrección' };
   return { c: 'warn', t: mismoDia(lim, ahora) ? 'Pendiente · Vence hoy' : 'Pendiente · Vence el ' + fD(o.fechaLimite) };
 }
+function tamGrupo(o) {
+  if (!S.tg) { S.tg = {}; (S.obs || []).forEach((x) => { const g = x.grupoId || x.id; S.tg[g] = (S.tg[g] || 0) + 1; }); }
+  return S.tg[o.grupoId || o.id] || 1;
+}
 function tarjetaObs(o, extra) {
   const b = estadoBarra(o);
+  const tg = tamGrupo(o);
   return '<button class="card click" data-go="#obs/' + esc(o.id) + '">' +
     '<div class="bar ' + b.c + '">' + esc(b.t) + '</div>' +
     '<h3>' + esc(corto(o.descripcion, 70)) + '</h3>' +
     '<div class="code">' + esc(o.id) + ' · ODM ' + esc(o.odm) + '</div>' +
     '<p class="meta">' + esc(o.empresa) + (o.distrito ? ' · ' + esc(o.distrito) : '') + (o.direccion ? '<br>' + esc(o.direccion) : '') + '</p>' +
+    (tg > 1 ? '<p class="meta" style="font-size:13px">Inspección ' + esc(o.grupoId) + ' · ' + tg + ' observaciones</p>' : '') +
     (extra || '') + '</button>';
 }
 const lista = (arr, vacio) => arr.length ? arr.map((o) => tarjetaObs(o)).join('') : '<div class="empty">' + esc(vacio || 'No hay observaciones aquí.') + '</div>';
@@ -418,7 +425,7 @@ function bannerCola() {
 }
 
 async function vInicio() {
-  const todas = await cargarObs();
+  const todas = await cargarObs(true);
   await contarCola();
   if (esContratista()) return vInicioCon(todas);
   const mias = misObs(todas);
@@ -444,57 +451,75 @@ function bannerInstalar() {
   return '';
 }
 
+function nuevoItem() { return { tipo: '', descripcion: '', comentario: '', foto: null, fechaFoto: null, gps: null, manualUbic: false, gpsIntentado: false }; }
+function nuevoReg() { return { clienteId: uid(), odm: null, manual: false, items: [], cur: nuevoItem() }; }
+const mapsPunto = (lat, lng) => 'https://www.google.com/maps/search/?api=1&query=' + lat + ',' + lng;
+function distancia(a, b) {
+  const R = 6371000, rad = (x) => x * Math.PI / 180;
+  const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return Math.round(2 * R * Math.asin(Math.sqrt(h)));
+}
+
 async function vRegistrar() {
   const emp = await cargarEmpresas();
-  const r = S.reg || (S.reg = { clienteId: uid(), tipo: '', descripcion: '', comentario: '', odm: null, manual: false });
+  if (S.reg && !S.reg.cur) S.reg = null;
+  const r = S.reg || (S.reg = nuevoReg());
+  const c = r.cur, n = r.items.length, fija = n > 0;
   const o = r.odm;
   let odmHtml;
   if (o && !r.manual) {
-    odmHtml = '<div class="card" style="gap:4px"><div class="code">ODM ' + esc(o.odm) + (o.distrito ? ' · ' + esc(o.distrito) : '') + '</div><p class="meta" style="color:var(--navy)">' + esc(o.cliente || '') + (o.direccion ? '<br>' + esc(o.direccion) : '') + (o.ov ? '<br>OV ' + esc(o.ov) : '') + '</p><button class="btn sec" data-act="cambiarODM" style="min-height:44px;margin-top:6px">Cambiar ODM</button></div>';
+    odmHtml = '<div class="card" style="gap:4px"><div class="code">ODM ' + esc(o.odm) + (o.distrito ? ' · ' + esc(o.distrito) : '') + '</div><p class="meta" style="color:var(--navy)">' + esc(o.cliente || '') + (o.direccion ? '<br>' + esc(o.direccion) : '') + (o.ov ? '<br>OV ' + esc(o.ov) : '') + '</p>' + (fija ? '' : '<button class="btn sec" data-act="cambiarODM" style="min-height:44px;margin-top:6px">Cambiar ODM</button>') + '</div>';
   } else if (r.manual) {
-    odmHtml = '<input class="in-t" id="r-odmm" data-in="regCampo" data-k="odmManual" placeholder="N° de ODM" inputmode="numeric" value="' + esc(r.odmManual || '') + '">' +
-      '<label class="f" for="r-dis">Distrito<input class="in-t" id="r-dis" data-in="regCampo" data-k="distrito" value="' + esc(r.distrito || '') + '"></label>' +
-      '<button class="btn sec" data-act="cambiarODM" style="min-height:44px">Buscar en la lista de ODM</button>';
+    odmHtml = '<input class="in-t" id="r-odmm" data-in="regCampo" data-k="odmManual" placeholder="N° de ODM" inputmode="numeric" value="' + esc(r.odmManual || '') + '"' + (fija ? ' disabled' : '') + '>' +
+      '<label class="f" for="r-dis">Distrito<input class="in-t" id="r-dis" data-in="regCampo" data-k="distrito" value="' + esc(r.distrito || '') + '"' + (fija ? ' disabled' : '') + '></label>' +
+      (fija ? '' : '<button class="btn sec" data-act="cambiarODM" style="min-height:44px">Buscar en la lista de ODM</button>');
   } else {
-    odmHtml = '<input class="in-t" id="r-odm" data-in="buscarODM" placeholder="Escribe el N° de ODM, OV o cliente" autocomplete="off" inputmode="search" value="' + esc(r.q || '') + '"><div id="sugg"></div>';
+    odmHtml = '<input class="in-t" id="r-odm" data-in="buscarODM" placeholder="Escribe parte del N° de ODM, OV o cliente" autocomplete="off" inputmode="search" value="' + esc(r.q || '') + '"><div id="sugg"></div>';
   }
   const empSel = o && !r.manual ? o.empresa : (r.empresa || '');
-  return cabecera('Nueva observación · 1 de 2', 'Describe el hallazgo', 'Los campos con * son obligatorios.') +
+  const lista = n ? '<h2>Observaciones de esta inspección (' + n + ')</h2>' + r.items.map((it, i) =>
+    '<div class="card" style="flex-direction:row;gap:12px;align-items:center;padding:12px"><img src="' + it.foto + '" alt="" style="width:64px;height:64px;object-fit:cover;border-radius:10px;flex:none"><div style="flex:1;min-width:0"><b>' + (i + 1) + '. ' + esc(it.tipo) + '</b><p class="meta" style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(it.descripcion) + '</p></div><button class="btn danger" data-act="quitarItem" data-i="' + i + '" style="width:auto;min-height:40px;font-size:14px;padding:6px 12px">Quitar</button></div>').join('') : '';
+  return cabecera(n ? 'Observación ' + (n + 1) + ' · 1 de 2' : 'Nueva observación · 1 de 2', n ? 'Siguiente hallazgo' : 'Describe el hallazgo', n ? 'Misma ODM. Describe la siguiente observación.' : 'Los campos con * son obligatorios.') +
     '<div class="steps">1 Datos de obra → 2 Evidencia</div>' +
-    '<label class="f" for="r-emp">Contratista *<select class="in-t" id="r-emp" data-in="regCampo" data-k="empresa"' + (o && !r.manual ? ' disabled' : '') + '><option value="">Selecciona la contratista</option>' + emp.filter((x) => x !== 'PLUZ').map((x) => '<option' + (norm(x) === norm(empSel) ? ' selected' : '') + '>' + esc(x) + '</option>').join('') + (empSel && !emp.some((x) => norm(x) === norm(empSel)) ? '<option selected>' + esc(empSel) + '</option>' : '') + '</select></label>' +
+    '<label class="f" for="r-emp">Contratista *<select class="in-t" id="r-emp" data-in="regCampo" data-k="empresa"' + ((o && !r.manual) || fija ? ' disabled' : '') + '><option value="">Selecciona la contratista</option>' + emp.filter((x) => x !== 'PLUZ').map((x) => '<option' + (norm(x) === norm(empSel) ? ' selected' : '') + '>' + esc(x) + '</option>').join('') + (empSel && !emp.some((x) => norm(x) === norm(empSel)) ? '<option selected>' + esc(empSel) + '</option>' : '') + '</select></label>' +
     '<div class="f" style="display:flex;flex-direction:column;gap:7px;font-weight:700;font-size:15px">ODM / Obra *' + odmHtml + '</div>' +
-    '<label class="f" for="r-tipo">Tipo de observación *<select class="in-t" id="r-tipo" data-in="regCampo" data-k="tipo"><option value="">Selecciona el tipo</option>' + TIPOS.map((t) => '<option' + (t === r.tipo ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>' +
-    '<label class="f" for="r-desc">Descripción *<textarea class="in-t" id="r-desc" data-in="regCampo" data-k="descripcion" placeholder="Ej. Fisura en vereda con desprendimiento de concreto.">' + esc(r.descripcion) + '</textarea></label>' +
-    '<label class="f" for="r-com">Comentario del inspector<input class="in-t" id="r-com" data-in="regCampo" data-k="comentario" placeholder="Ej. Se requiere reparación inmediata." value="' + esc(r.comentario) + '"></label>' +
-    '<div class="box info"><b class="t">Trazabilidad desde el origen</b><p>La observación guardará tu ID, fecha, hora y ubicación de captura.</p></div>' +
+    lista +
+    '<label class="f" for="r-tipo">Tipo de observación *<select class="in-t" id="r-tipo" data-in="regCampo" data-k="cur.tipo"><option value="">Selecciona el tipo</option>' + TIPOS.map((t) => '<option' + (t === c.tipo ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></label>' +
+    '<label class="f" for="r-desc">Descripción *<textarea class="in-t" id="r-desc" data-in="regCampo" data-k="cur.descripcion" placeholder="Ej. Fisura en vereda con desprendimiento de concreto.">' + esc(c.descripcion) + '</textarea></label>' +
+    '<label class="f" for="r-com">Comentario del inspector<input class="in-t" id="r-com" data-in="regCampo" data-k="cur.comentario" placeholder="Ej. Se requiere reparación inmediata." value="' + esc(c.comentario) + '"></label>' +
+    '<div class="box info"><b class="t">Trazabilidad desde el origen</b><p>Cada observación guarda tu ID, fecha, hora y la ubicación GPS donde tomaste la foto.</p></div>' +
     '<div id="r-err"></div>' +
     '<button class="btn pri" data-act="continuarReg">Continuar con evidencia</button>' +
-    '<button class="btn sec" data-act="guardarBorrador">Guardar borrador</button>';
+    (n ? '<button class="btn sec" data-act="terminarSinOtra">Registrar solo las ' + n + ' anteriores</button>' : '<button class="btn sec" data-act="guardarBorrador">Guardar borrador</button>');
 }
 
 function vRegistrar2() {
   const r = S.reg;
-  if (!r || (!r.odm && !r.odmManual)) { setTimeout(() => go('#registrar'), 0); return ''; }
+  if (!r || !r.cur || (!r.odm && !r.odmManual)) { setTimeout(() => go('#registrar'), 0); return ''; }
+  const c = r.cur, n = r.items.length;
   const odm = r.manual ? r.odmManual : r.odm.odm;
   const emp = r.manual ? r.empresa : r.odm.empresa;
-  if (r.direccion === undefined) r.direccion = r.manual ? '' : [r.odm.direccion, r.odm.distrito].filter(Boolean).join(' · ');
-  const g = r.gps;
-  const gpsBar = r.manualUbic ? '<div class="bar info">Ubicación manual · completa la dirección</div>' :
+  if (r.direccion === undefined) r.direccion = r.manual ? (r.distrito || '') : [r.odm.direccion, r.odm.distrito].filter(Boolean).join(' · ');
+  const g = c.gps;
+  const gpsBar = c.manualUbic ? '<div class="bar info">Ubicación manual · completa la dirección</div>' :
     g ? '<div class="bar ok">GPS activado · Ubicación detectada' + (g.acc ? ' (±' + g.acc + ' m)' : '') + '</div>' :
-      r.gpsBuscando ? '<div class="bar info">Buscando tu ubicación…</div>' : '<div class="bar warn">No se pudo obtener el GPS. Completa la dirección manualmente.</div>';
-  const listo = r.foto && (r.direccion || '').trim();
-  if (!r.gps && !r.manualUbic && !r.gpsIntentado) S.despues = () => { r.gpsIntentado = true; buscarGPS(); };
-  return cabecera('Nueva observación · 2 de 2', 'Evidencia en campo', 'ODM ' + esc(odm) + ' · ' + esc(emp)) +
-    (r.foto ? '<div class="card"><b>Foto capturada · ' + esc(fDTy(r.fechaFoto)) + '</b><div class="photo"><img src="' + r.foto + '" alt="Foto de la observación"></div></div><button class="btn sec" data-act="fotoReg">Tomar otra foto</button>'
+      c.gpsBuscando ? '<div class="bar info">Buscando tu ubicación…</div>' : '<div class="bar warn">No se pudo obtener el GPS. Activa la ubicación o completa la dirección.</div>';
+  const listo = c.foto && (r.direccion || '').trim();
+  const total = n + (c.foto ? 1 : 0);
+  if (!c.gps && !c.manualUbic && !c.gpsIntentado) S.despues = () => { c.gpsIntentado = true; buscarGPS(); };
+  return cabecera((n ? 'Observación ' + (n + 1) : 'Nueva observación') + ' · 2 de 2', 'Evidencia en campo', 'ODM ' + esc(odm) + ' · ' + esc(emp) + ' · ' + esc(c.tipo)) +
+    (c.foto ? '<div class="card"><b>Foto capturada · ' + esc(fDTy(c.fechaFoto)) + '</b><div class="photo"><img src="' + c.foto + '" alt="Foto de la observación"></div></div><button class="btn sec" data-act="fotoReg">Tomar otra foto</button>'
       : '<button class="shot" data-act="fotoReg">' + ic('camera') + 'Tomar foto<span class="meta" style="font-weight:400;font-size:14px">La fecha, hora y ubicación se sellan en la foto</span></button>') +
     gpsBar +
-    '<label class="f" for="r-dir">Dirección *<input class="in-t" id="r-dir" data-in="regCampo" data-k="direccion" value="' + esc(r.direccion) + '" placeholder="Calle, número y distrito"></label>' +
-    (g && !r.manualUbic ? '<p class="meta" style="font-size:14px;margin-top:-8px">Lat. ' + g.lat + ' · Long. ' + g.lng + '</p>' : '') +
-    (r.manualUbic ? '<button class="btn sec" data-act="usarGPS">Usar el GPS del celular</button>' : '<button class="btn sec" data-act="ubicManual">Ingresar ubicación manual</button>') +
+    (g && !c.manualUbic ? '<a class="btn sec" href="' + esc(mapsPunto(g.lat, g.lng)) + '" target="_blank" rel="noopener">' + ic('pin') + ' Ver ubicación de la foto en Google Maps</a>' : '') +
+    '<label class="f" for="r-dir">Dirección de la obra *<input class="in-t" id="r-dir" data-in="regCampo" data-k="direccion" value="' + esc(r.direccion) + '" placeholder="Calle, número y distrito"></label>' +
+    (c.manualUbic ? '<button class="btn sec" data-act="usarGPS">Usar el GPS del celular</button>' : '<button class="btn sec" data-act="ubicManual">Ingresar ubicación manual</button>') +
     '<div class="box warn"><b class="t">Permisos de cámara y ubicación</b><p>Si deniegas el GPS, completa la dirección manualmente. La foto debe tomarse desde la aplicación.</p></div>' +
     '<div id="r2-err"></div>' +
-    '<button class="btn pri" data-act="registrarObs"' + (listo ? '' : ' disabled') + '>Registrar observación</button>' +
-    '<p class="meta" style="font-size:14px;margin:0">Fecha y hora automáticas. La foto se guarda en la carpeta OBRAS Q de Google Drive.</p>' +
+    '<button class="btn cta" data-act="agregarOtra"' + (c.foto ? '' : ' disabled') + '>＋ Añadir otra observación en esta ODM</button>' +
+    '<button class="btn pri" data-act="registrarObs"' + (listo ? '' : ' disabled') + '>' + (total > 1 ? 'Registrar las ' + total + ' observaciones' : 'Registrar observación') + '</button>' +
+    '<p class="meta" style="font-size:14px;margin:0">Fecha y hora automáticas. Las fotos se guardan en la carpeta OBRAS Q de Google Drive. La contratista recibe un solo correo con todas.</p>' +
     '<button class="btn sec" data-go="#registrar">Volver al paso 1</button>';
 }
 
@@ -502,18 +527,19 @@ function vRegistrada() {
   const u = S.ultimo;
   if (!u) { setTimeout(() => go('#inicio'), 0); return ''; }
   if (u.local) {
-    return cabecera('Guardado local', 'Observación registrada', 'Tu hallazgo está protegido en este dispositivo.') +
+    return cabecera('Guardado local', u.cantidad > 1 ? 'Observaciones registradas' : 'Observación registrada', 'Tu hallazgo está protegido en este dispositivo.') +
       '<div class="bar warn">Pendiente de sincronización</div>' +
-      '<div class="card"><div style="font-size:26px;font-weight:700;color:var(--blue)">Por enviar</div><p class="meta" style="color:var(--navy)">ODM ' + esc(u.odm) + '<br>' + esc(corto(u.descripcion, 60)) + '<br>' + esc(fDTy(u.fecha)) + '</p><div class="bar warn">Datos y foto guardados · Por enviar</div></div>' +
+      '<div class="card"><div style="font-size:26px;font-weight:700;color:var(--blue)">Por enviar · ' + u.cantidad + '</div><p class="meta" style="color:var(--navy)">ODM ' + esc(u.odm) + '<br>' + esc(corto(u.descripcion, 60)) + '<br>' + esc(fDTy(u.fecha)) + '</p><div class="bar warn">Datos y fotos guardados · Por enviar</div></div>' +
       '<div class="box warn"><b class="t">Sin conexión</b><p>Se enviará automáticamente cuando vuelva el internet. También puedes reintentar ahora.</p></div>' +
       '<button class="btn pri" data-act="sincronizar">Reintentar sincronización</button><button class="btn sec" data-go="#inicio">Volver al inicio</button>' +
-      '<div class="box ok"><b class="t">Estado al completar el envío</b><p>Sincronizado: registro en la hoja OBRAS Q y foto en Google Drive. La contratista recibirá el aviso por correo.</p></div>';
+      '<div class="box ok"><b class="t">Estado al completar el envío</b><p>Sincronizado: registro en la hoja OBRAS Q y fotos en Google Drive. La contratista recibirá el aviso por correo.</p></div>';
   }
-  const o = u.obs;
-  return cabecera('Sincronizado', 'Observación registrada', 'Se avisó por correo a ' + esc(o.empresa) + '.') +
+  const lista = u.res.observaciones, o = lista[0];
+  return cabecera('Sincronizado', lista.length > 1 ? lista.length + ' observaciones registradas' : 'Observación registrada', 'Se avisó por correo a ' + esc(o.empresa) + '.') +
     '<div class="bar ok">Guardado en la nube · Plazo hasta el ' + esc(fDT(o.fechaLimite)) + '</div>' +
-    '<div class="card"><div style="font-size:28px;font-weight:700;color:var(--blue)">' + esc(o.id) + '</div><p class="meta" style="color:var(--navy)">ODM ' + esc(o.odm) + '<br>' + esc(corto(o.descripcion, 60)) + '<br>' + esc(fDTy(o.fechaRegistro)) + '</p></div>' +
-    '<button class="btn pri" data-go="#obs/' + esc(o.id) + '">Ver observación</button><button class="btn cta" data-act="nuevaObs">＋ Registrar otra</button><button class="btn sec" data-go="#inicio">Volver al inicio</button>';
+    '<div class="card"><div style="font-size:28px;font-weight:700;color:var(--blue)">' + esc(lista.length > 1 ? 'Inspección ' + u.res.grupoId : o.id) + '</div><p class="meta" style="color:var(--navy)">ODM ' + esc(o.odm) + ' · ' + esc(fDTy(o.fechaRegistro)) + '</p>' +
+    lista.map((x) => '<a class="code" href="#obs/' + esc(x.id) + '">' + esc(x.id) + '</a><span class="meta" style="font-size:14px;margin-top:-6px">' + esc(x.tipo) + ' · ' + esc(corto(x.descripcion, 60)) + '</span>').join('') + '</div>' +
+    '<button class="btn pri" data-go="#obs/' + esc(o.id) + '">Ver observación' + (lista.length > 1 ? 'es' : '') + '</button><button class="btn cta" data-act="nuevaObs">＋ Registrar en otra ODM</button><button class="btn sec" data-go="#inicio">Volver al inicio</button>';
 }
 
 function filtrarObs(todas) {
@@ -611,32 +637,65 @@ function linkMapa(o) {
   return 'https://www.google.com/maps/dir/?api=1&destination=' + encodeURIComponent([o.direccion, o.distrito, 'Lima, Perú'].filter(Boolean).join(', '));
 }
 
+function botonesUbicacion(o) {
+  return (o.lat && o.lng ? '<a class="btn sec" href="' + esc(mapsPunto(o.lat, o.lng)) + '" target="_blank" rel="noopener">' + ic('pin') + ' Ver dónde se tomó la foto (GPS exacto)</a>' : '') +
+    '<a class="btn sec" href="' + esc(linkMapa(o)) + '" target="_blank" rel="noopener">Cómo llegar' + (o.lat && o.lng ? '' : ' (por dirección)') + '</a>';
+}
+function textoDistancia(o, x) {
+  if (!(o.lat && o.lng && x && x.lat && x.lng)) return '';
+  const m = distancia({ lat: o.lat, lng: o.lng }, { lat: x.lat, lng: x.lng });
+  return '<div class="bar ' + (m <= 50 ? 'ok' : 'warn') + '">Fotos tomadas a ' + (m < 1000 ? m + ' m' : (m / 1000).toFixed(1) + ' km') + ' de distancia' + (m <= 50 ? ' · mismo lugar' : ' · revisa que sea el mismo punto') + '</div>';
+}
+
 async function vObs(id) {
   const d = await cargarDetalle(id, true);
   const o = d.obs, b = estadoBarra(o), v = vis(o);
   const ult = d.descargos[d.descargos.length - 1];
+  const grupo = d.grupo || [o];
+  const g = o.grupoId || o.id;
+  const grupoHtml = grupo.length > 1 ? '<div class="card"><h3>Inspección ' + esc(g) + ' · ' + grupo.length + ' observaciones</h3>' +
+    grupo.map((x) => { const bb = estadoBarra(x); return '<a href="#obs/' + esc(x.id) + '" style="text-decoration:none;color:inherit;display:flex;gap:10px;align-items:center;justify-content:space-between;padding:8px 0;border-top:1px solid var(--line)"><span><b class="code">' + esc(x.id) + '</b> ' + esc(corto(x.descripcion, 40)) + (x.id === o.id ? ' <span class="meta" style="font-size:13px">(esta)</span>' : '') + '</span><span class="bar ' + bb.c + '" style="padding:4px 8px;font-size:12px;white-space:nowrap">' + esc(bb.t.split(' · ')[0]) + '</span></a>'; }).join('') +
+    (esContratista() && grupo.filter(porAtender).length > 1 ? '<button class="btn cta" data-go="#descargo/' + esc(g) + '">Registrar descargo de las ' + grupo.filter(porAtender).length + '</button>' : '') +
+    (esInspector() && grupo.filter((x) => vis(x) === 'descargo').length > 1 ? '<button class="btn pri" data-go="#validar/' + esc(g) + '">Revisar las ' + grupo.filter((x) => vis(x) === 'descargo').length + ' juntas</button>' : '') + '</div>' : '';
   return '<p class="eyebrow">' + esc(o.id) + ' · ODM ' + esc(o.odm) + '</p><h1>' + esc(corto(o.descripcion, 90)) + '</h1>' +
-    '<p class="sub">' + esc(o.empresa) + (o.direccion ? ' · ' + esc(o.direccion) : '') + (o.distrito ? ', ' + esc(o.distrito) : '') + '</p>' +
-    '<div class="bar ' + b.c + '">' + esc(b.t) + (v === 'pendiente' || v === 'rechazada' ? ' · Vence el ' + esc(fDT(o.fechaLimite)) : '') + '</div>' +
+    '<p class="sub">' + esc(o.empresa) + (o.direccion ? ' · ' + esc(o.direccion) : '') + (o.distrito && (o.direccion || '').indexOf(o.distrito) < 0 ? ', ' + esc(o.distrito) : '') + '</p>' +
+    '<div class="bar ' + b.c + '">' + esc(b.t) + (v === 'pendiente' || v === 'rechazada' ? ' · ' + hora(new Date(o.fechaLimite)) + (v === 'rechazada' ? ' · Vence el ' + esc(fD(o.fechaLimite)) : '') : '') + '</div>' +
     bloqueFoto('Evidencia del inspector', o.fotoId, o.fechaFoto) +
     '<p style="margin:0;font-size:17px">' + esc(o.tipo) + ' · ' + esc(o.descripcion) + '</p>' + (o.comentario ? '<p class="meta">' + esc(o.comentario) + '</p>' : '') +
-    (ult ? bloqueFoto('Descargo del contratista', ult.fotoId, ult.fecha) +
+    botonesUbicacion(o) +
+    (ult ? bloqueFoto('Descargo del contratista', ult.fotoId, ult.fecha) + textoDistancia(o, ult) +
+      (ult.lat && ult.lng ? '<a class="btn sec" href="' + esc(mapsPunto(ult.lat, ult.lng)) + '" target="_blank" rel="noopener">' + ic('pin') + ' Ver dónde se tomó la foto del descargo</a>' : '') +
       '<div class="card"><b>Descargo · ' + esc(ult.resultado) + (ult.fueraDePlazo ? ' · Fuera de plazo' : '') + '</b><p style="margin:0">' + esc(ult.comentario) + '</p>' +
       (ult.adjuntoId ? '<a class="code" href="' + esc(archivoUrl(ult.adjuntoId)) + '" target="_blank" rel="noopener">Ver adjunto: ' + esc(ult.adjuntoNombre) + '</a>' : '') +
       (ult.resultado === 'Rechazado' ? '<div class="box bad"><b class="t">Motivo del rechazo</b><p>' + esc(ult.motivoRechazo) + '</p><p><b>Indicaciones:</b> ' + esc(ult.indicaciones) + '</p></div>' : '') +
       (ult.comentarioInspector && ult.resultado === 'Validado' ? '<p class="meta">Inspector: ' + esc(ult.comentarioInspector) + '</p>' : '') + '</div>' : '') +
-    '<div class="card"><h3>Trazabilidad</h3><div class="tl">' + d.historial.map((h) => '<div><small>' + esc(fDT(h.fecha)) + '</small><b>' + esc(h.usuario) + ' · ' + esc(h.accion) + '</b>' + (h.detalle ? '<span class="meta" style="font-size:14px">' + esc(h.detalle) + '</span>' : '') + '</div>').join('') + '</div></div>' +
     (esContratista() && porAtender(o) ? '<button class="btn cta" data-go="#descargo/' + esc(o.id) + '">' + (v === 'rechazada' ? 'Volver a registrar descargo' : 'Registrar descargo') + '</button>' : '') +
     (esInspector() && v === 'descargo' ? '<button class="btn pri" data-go="#validar/' + esc(o.id) + '">Revisar evidencia</button>' : '') +
-    '<a class="btn sec" href="' + esc(linkMapa(o)) + '" target="_blank" rel="noopener">' + ic('pin') + ' Ver ubicación · Cómo llegar</a>' +
+    grupoHtml +
+    '<div class="card"><h3>Trazabilidad</h3><div class="tl">' + d.historial.map((h) => '<div><small>' + esc(fDT(h.fecha)) + '</small><b>' + esc(h.usuario) + ' · ' + esc(h.accion) + '</b>' + (h.detalle ? '<span class="meta" style="font-size:14px">' + esc(h.detalle) + '</span>' : '') + '</div>').join('') + '</div></div>' +
     (esInspector() ? '<button class="btn sec" data-go="#liquidacion/' + esc(o.odm) + '">Consultar liquidación parcial</button>' : '');
+}
+
+function agrupar(arr) {
+  const m = {}, orden = [];
+  arr.forEach((o) => { const g = o.grupoId || o.id; if (!m[g]) { m[g] = []; orden.push(g); } m[g].push(o); });
+  return orden.map((g) => ({ g: g, items: m[g] }));
+}
+const PESO = { vencida: 4, rechazada: 3, pendiente: 2, descargo: 1, validada: 0 };
+function tarjetaGrupo(gr, boton) {
+  if (gr.items.length === 1) return tarjetaObs(gr.items[0]) + boton(gr.items[0].id, 1, gr.items[0]);
+  const peor = gr.items.slice().sort((a, b) => PESO[vis(b)] - PESO[vis(a)])[0];
+  const b = estadoBarra(peor), o = gr.items[0];
+  return '<div class="card"><div class="bar ' + b.c + '">' + esc(b.t) + '</div><h3>ODM ' + esc(o.odm) + ' · ' + gr.items.length + ' observaciones</h3><div class="code">Inspección ' + esc(gr.g) + '</div>' +
+    '<p class="meta">' + esc(o.empresa) + (o.distrito ? ' · ' + esc(o.distrito) : '') + (o.direccion ? '<br>' + esc(o.direccion) : '') + '</p>' +
+    gr.items.map((x) => '<a href="#obs/' + esc(x.id) + '" style="text-decoration:none;color:inherit;padding:6px 0;border-top:1px solid var(--line)"><b class="code">' + esc(x.id) + '</b> ' + esc(corto(x.descripcion, 55)) + '</a>').join('') + '</div>' + boton(gr.g, gr.items.length, o);
 }
 
 async function vDescargos() {
   const todas = await cargarObs();
   const arr = todas.filter((o) => vis(o) === 'descargo');
   const q = norm(S.qDes || '');
-  const fil = arr.filter((o) => !q || norm(o.odm + ' ' + o.empresa + ' ' + o.id).indexOf(q) >= 0);
+  const fil = arr.filter((o) => !q || norm(o.odm + ' ' + o.empresa + ' ' + o.id + ' ' + (o.grupoId || '')).indexOf(q) >= 0);
   const fuera = arr.filter((o) => o.ultimoDescargo && o.ultimoDescargo.fueraDePlazo).length;
   return cabecera('Inspector · Validación', 'Descargos por revisar', 'Evalúa la evidencia antes de cerrar cada hallazgo.') +
     '<div class="bar ' + (arr.length ? 'warn' : 'info') + '">' + arr.length + ' por validar' + (fuera ? ' · ' + fuera + ' fuera de plazo' : '') + '</div>' +
@@ -645,22 +704,41 @@ async function vDescargos() {
 }
 function listaDescargos(arr) {
   if (!arr.length) return '<div class="empty">No hay descargos pendientes de revisión.</div>';
-  return arr.map((o) => tarjetaObs(o) + '<p class="meta" style="font-size:14px;margin:-6px 0 0">Descargo enviado · ' + esc(fDT(o.ultimoDescargo && o.ultimoDescargo.fecha)) + '</p><button class="btn pri" data-go="#validar/' + esc(o.id) + '">Revisar evidencia</button>').join('');
+  return agrupar(arr).map((gr) => tarjetaGrupo(gr, (id, n, o) => '<p class="meta" style="font-size:14px;margin:-6px 0 0">Descargo enviado · ' + esc(fDT(o.ultimoDescargo && o.ultimoDescargo.fecha)) + '</p><button class="btn pri" data-go="#validar/' + esc(id) + '">Revisar evidencia' + (n > 1 ? ' (' + n + ')' : '') + '</button>')).join('');
 }
 
 async function vValidar(id) {
-  const d = await cargarDetalle(id, true);
-  const o = d.obs, ult = d.descargos[d.descargos.length - 1];
-  if (vis(o) !== 'descargo' || !ult) return cabecera('Validación', 'No hay descargo por revisar', 'Esta observación no tiene un descargo pendiente.') + '<button class="btn sec" data-go="#obs/' + esc(id) + '">Ver observación</button>';
-  return cabecera('Validación · ' + o.id, 'Compara y valida', 'ODM ' + esc(o.odm) + ' · ' + esc(o.empresa) + (o.distrito ? ' · ' + esc(o.distrito) : '')) +
-    (ult.fueraDePlazo ? '<div class="bar warn">Descargo enviado fuera del plazo de ' + CFG.PLAZO_DIAS + ' días</div>' : '') +
-    bloqueFoto('Antes · Inspector', o.fotoId, o.fechaFoto) + bloqueFoto('Después · Contratista', ult.fotoId, ult.fecha) +
-    '<div><b>Descargo del contratista</b><p style="margin:6px 0 0">' + esc(ult.comentario) + '</p>' + (ult.adjuntoId ? '<a class="code" href="' + esc(archivoUrl(ult.adjuntoId)) + '" target="_blank" rel="noopener">Ver adjunto: ' + esc(ult.adjuntoNombre) + '</a>' : '') + '</div>' +
-    '<form novalidate data-form="validar" data-id="' + esc(id) + '" class="head" style="gap:16px">' +
-    '<label class="f" for="v-com">Comentario del inspector *<textarea class="in-t" id="v-com" name="comentario" placeholder="Ej. Se verificó en campo la corrección del hallazgo." required></textarea></label>' +
-    '<label class="chk"><input type="checkbox" name="mismoAngulo"> La evidencia corresponde al mismo ángulo y encuadre.</label><div id="v-err"></div>' +
-    '<button class="btn pri" type="submit">Validar y cerrar observación</button></form>' +
-    '<button class="btn sec" data-go="#rechazar/' + esc(id) + '">Rechazar descargo</button>';
+  const g = await api('obtenerGrupo', id.indexOf('G-') === 0 ? { grupo: id } : { id: id });
+  const items = g.items.filter((it) => vis(it.obs) === 'descargo' && it.descargos.length);
+  if (!items.length) return cabecera('Validación', 'No hay descargos por revisar', 'Estas observaciones no tienen descargos pendientes.') + '<button class="btn sec" data-go="#descargos">Volver a validaciones</button>';
+  if (!S.val || S.val.key !== id) S.val = { key: id, dec: {}, comun: '' };
+  S.valItems = items;
+  const o0 = items[0].obs, n = items.length;
+  const bloques = items.map((it, k) => {
+    const o = it.obs, x = it.descargos[it.descargos.length - 1];
+    const dec = S.val.dec[o.id] || (S.val.dec[o.id] = { accion: 'validar', motivo: '', indicaciones: '' });
+    return '<div class="card" style="gap:10px"><h3>' + (n > 1 ? (k + 1) + '. ' : '') + esc(o.tipo) + '</h3><div class="code">' + esc(o.id) + '</div><p class="meta" style="color:var(--navy)">' + esc(o.descripcion) + '</p>' +
+      (x.fueraDePlazo ? '<div class="bar warn">Descargo enviado fuera del plazo de ' + CFG.PLAZO_DIAS + ' días</div>' : '') +
+      '<div class="row2"><div><b style="font-size:14px">Antes · ' + esc(fD(o.fechaFoto)) + '</b><div class="photo" style="margin-top:4px">' + imgFoto(o.fotoId, 'Antes') + '</div></div>' +
+      '<div><b style="font-size:14px">Después · ' + esc(fD(x.fecha)) + '</b><div class="photo" style="margin-top:4px">' + imgFoto(x.fotoId, 'Después') + '</div></div></div>' +
+      textoDistancia(o, x) +
+      '<p style="margin:0"><b>Descargo:</b> ' + esc(x.comentario) + '</p>' + (x.adjuntoId ? '<a class="code" href="' + esc(archivoUrl(x.adjuntoId)) + '" target="_blank" rel="noopener">Ver adjunto: ' + esc(x.adjuntoNombre) + '</a>' : '') +
+      '<div class="chips"><button class="chip' + (dec.accion === 'validar' ? ' on' : '') + '" data-act="decidir" data-id="' + esc(o.id) + '" data-v="validar">✓ Validar</button><button class="chip' + (dec.accion === 'rechazar' ? ' on' : '') + '" data-act="decidir" data-id="' + esc(o.id) + '" data-v="rechazar" style="' + (dec.accion === 'rechazar' ? 'background:var(--bad);border-color:var(--bad)' : '') + '">✕ Rechazar</button></div>' +
+      (dec.accion === 'rechazar' ? '<label class="f" for="m-' + esc(o.id) + '">Motivo del rechazo *<textarea class="in-t" id="m-' + esc(o.id) + '" data-in="valCampo" data-id="' + esc(o.id) + '" data-k="motivo" placeholder="Ej. La foto no corresponde al encuadre original.">' + esc(dec.motivo) + '</textarea></label>' +
+        '<label class="f" for="i-' + esc(o.id) + '">Indicaciones al contratista *<textarea class="in-t" id="i-' + esc(o.id) + '" data-in="valCampo" data-id="' + esc(o.id) + '" data-k="indicaciones" placeholder="Ej. Vuelve a tomar la foto desde el mismo punto.">' + esc(dec.indicaciones) + '</textarea></label>' : '') + '</div>';
+  }).join('');
+  const nVal = items.filter((it) => S.val.dec[it.obs.id].accion === 'validar').length;
+  return cabecera('Validación · ' + (n > 1 ? 'Inspección ' + g.grupoId : o0.id), 'Compara y valida', 'ODM ' + esc(o0.odm) + ' · ' + esc(o0.empresa) + (o0.distrito ? ' · ' + esc(o0.distrito) : '') + (n > 1 ? ' · ' + n + ' descargos' : '')) +
+    bloques +
+    (nVal ? '<label class="f" for="v-com">Comentario del inspector para las validadas *<textarea class="in-t" id="v-com" data-in="valComun" placeholder="Ej. Se verificó en campo la corrección del hallazgo.">' + esc(S.val.comun) + '</textarea></label>' +
+      '<label class="chk"><input type="checkbox" id="v-ang"> La evidencia validada corresponde al mismo ángulo y encuadre.</label>' : '') +
+    '<div class="box info"><b class="t">Decisión trazable</b><p>Se guardarán tu ID, comentarios, fecha y hora. La contratista recibirá un correo con el resultado de cada observación.</p></div>' +
+    '<div id="v-err"></div>' +
+    '<button class="btn pri" data-act="guardarRevision">' + (n === 1 ? (nVal ? 'Validar y cerrar observación' : 'Confirmar rechazo') : 'Guardar revisión · ' + nVal + ' validadas, ' + (n - nVal) + ' rechazadas') + '</button>' +
+    '<button class="btn sec" data-go="#descargos">Volver</button>';
+}
+function imgFoto(id, alt) {
+  return id ? '<img src="' + esc(fotoUrl(id)) + '" alt="' + esc(alt) + '" loading="lazy" onerror="this.onerror=null;this.src=\'https://lh3.googleusercontent.com/d/' + esc(id) + '\'">' : '<span class="ph">Sin foto</span>';
 }
 
 function vRechazar(id) {
@@ -684,30 +762,61 @@ async function vCerrada(id) {
     '<button class="btn sec" data-go="#obs/' + esc(id) + '">Ver historial completo</button><button class="btn pri" data-go="#descargos">Volver a validaciones</button>';
 }
 
+function estadoODMs(todas) {
+  const m = {};
+  todas.forEach((o) => { (m[o.odm] = m[o.odm] || []).push(o); });
+  const ahora = Date.now(), plazo = CFG.PLAZO_DIAS * DIA;
+  return Object.keys(m).map((odm) => {
+    const l = m[odm], ab = l.filter(abierta);
+    const bloq = ab.filter((o) => ahora - new Date(o.fechaRegistro).getTime() >= plazo);
+    return { odm: odm, empresa: l[0].empresa, distrito: l[0].distrito, cliente: l[0].cliente, total: l.length, abiertas: ab.length, bloquean: bloq.length, cerradas: l.length - ab.length,
+      estado: bloq.length ? 'bloqueada' : (ab.length ? 'plazo' : 'habilitada') };
+  }).sort((a, b) => ({ bloqueada: 0, plazo: 1, habilitada: 2 }[a.estado] - { bloqueada: 0, plazo: 1, habilitada: 2 }[b.estado]) || a.odm.localeCompare(b.odm));
+}
+function tarjetaLiq(e) {
+  const bar = e.estado === 'bloqueada' ? '<div class="bar bad">Bloqueada · ' + e.bloquean + (e.bloquean === 1 ? ' observación' : ' observaciones') + ' con ' + CFG.PLAZO_DIAS + '+ días</div>'
+    : e.estado === 'plazo' ? '<div class="bar warn">Habilitada por ahora · ' + e.abiertas + ' abierta' + (e.abiertas === 1 ? '' : 's') + ' dentro del plazo</div>'
+      : '<div class="bar ok">Habilitada · ' + (e.total ? e.cerradas + ' cerrada' + (e.cerradas === 1 ? '' : 's') : 'sin observaciones') + '</div>';
+  return '<button class="card click" data-go="#liquidacion/' + esc(e.odm) + '">' + bar + '<h3>ODM ' + esc(e.odm) + '</h3><p class="meta">' + esc(e.empresa || '') + (e.distrito ? ' · ' + esc(e.distrito) : '') + (e.cliente ? '<br>' + esc(e.cliente) : '') + '</p></button>';
+}
+function filtrarLiq(lista, q) {
+  q = norm(q);
+  return lista.filter((e) => !q || norm(e.odm + ' ' + e.empresa + ' ' + e.distrito + ' ' + e.cliente).indexOf(q) >= 0);
+}
+
 async function vLiquidacion(odm) {
   const todas = await cargarObs();
-  const odms = Array.from(new Set(todas.map((o) => o.odm))).sort();
-  const selector = '<form novalidate data-form="liquidacion" class="head" style="gap:12px"><label class="f" for="q-odm">ODM / Obra<input class="in-t" id="q-odm" name="odm" list="odm-list" inputmode="numeric" placeholder="N° de ODM" value="' + esc(odm || '') + '" required></label>' +
-    '<datalist id="odm-list">' + odms.map((x) => '<option value="' + esc(x) + '">').join('') + '</datalist><button class="btn sec" type="submit">Consultar ODM</button></form>';
   const hoy = new Date();
   const titulo = 'Revisión del estado de la ODM · ' + hoy.getDate() + ' ' + MESES[hoy.getMonth()] + ' ' + hoy.getFullYear();
-  if (!odm) return cabecera('Control de calidad', 'Liquidación parcial', titulo) + selector + '<div class="box info"><b class="t">Regla de negocio</b><p>Si la ODM tiene observaciones abiertas con antigüedad de ' + CFG.PLAZO_DIAS + ' días o más, no se autoriza la liquidación parcial.</p></div>';
+  if (!odm) {
+    const lista = estadoODMs(todas);
+    S.liqLista = lista;
+    const fil = filtrarLiq(lista, S.qLiq || '');
+    const nb = lista.filter((e) => e.estado === 'bloqueada').length;
+    return cabecera('Control de calidad', 'Liquidación parcial', titulo) +
+      '<label class="f" for="q-liq">Buscar ODM<input class="in-t" id="q-liq" data-in="liqQ" placeholder="Parte del N° de ODM, cliente, contratista o distrito" autocomplete="off" value="' + esc(S.qLiq || '') + '"></label>' +
+      '<div class="bar ' + (nb ? 'bad' : 'ok') + '">' + lista.length + ' ODM con observaciones · ' + nb + ' bloqueada' + (nb === 1 ? '' : 's') + '</div>' +
+      '<div id="liq-res" class="head" style="gap:16px">' + (fil.length ? fil.map(tarjetaLiq).join('') : '<div class="empty">Ninguna ODM con observaciones coincide.</div>') + '</div>' +
+      '<div id="liq-cat" class="head" style="gap:12px"></div>' +
+      '<div class="box info"><b class="t">Regla de negocio</b><p>Si la ODM tiene observaciones abiertas con antigüedad de ' + CFG.PLAZO_DIAS + ' días o más, no se autoriza la liquidación parcial. Las ODM sin observaciones están habilitadas.</p></div>';
+  }
   let r;
   try { r = await api('liquidacion', { odm: odm }); }
-  catch (e) { return cabecera('Control de calidad', 'Liquidación parcial', titulo) + selector + errorBox(e.message); }
+  catch (e) { return cabecera('Control de calidad', 'Liquidación parcial', titulo) + errorBox(e.message) + '<button class="btn sec" data-go="#liquidacion">Ver todas las ODM</button>'; }
+  const info = '<div class="card" style="gap:4px"><div class="code">ODM ' + esc(r.odm.odm) + '</div><p class="meta" style="color:var(--navy)">' + esc(r.odm.empresa || '') + (r.odm.distrito ? ' · ' + esc(r.odm.distrito) : '') + (r.odm.cliente ? '<br>' + esc(r.odm.cliente) : '') + '</p></div>';
   if (r.bloqueada) {
-    return cabecera('Control de calidad', 'Liquidación parcial', titulo) + selector +
+    return cabecera('Control de calidad', 'Liquidación parcial', titulo) + info +
       '<div class="box bad"><b class="t">Liquidación bloqueada</b><p>Esta ODM tiene observaciones pendientes con antigüedad de ' + r.plazoDias + ' días o más. No se autoriza la liquidación parcial.</p></div>' +
       '<h2>' + r.bloquean.length + (r.bloquean.length === 1 ? ' observación que bloquea' : ' observaciones que bloquean') + '</h2>' +
       r.bloquean.map((o) => '<button class="card click" data-go="#obs/' + esc(o.id) + '"><div class="bar bad">' + o.dias + ' días · ' + esc(o.estado) + '</div><h3>' + esc(corto(o.descripcion, 60)) + '</h3><div class="code">' + esc(o.id) + ' · Ver observación →</div></button>').join('') +
       '<button class="btn" disabled>Liquidación no disponible</button>' +
-      '<button class="btn sec" data-act="verODM" data-odm="' + esc(odm) + '">Ver observaciones pendientes</button>';
+      '<button class="btn sec" data-act="verODM" data-odm="' + esc(odm) + '">Ver observaciones pendientes</button><button class="btn sec" data-go="#liquidacion">Ver todas las ODM</button>';
   }
-  return cabecera('Control de calidad', 'Liquidación habilitada', titulo) + selector +
+  return cabecera('Control de calidad', 'Liquidación habilitada', titulo) + info +
     '<div class="box ok"><b class="t">Sin bloqueo por calidad</b><p>No hay observaciones pendientes con antigüedad de ' + r.plazoDias + ' días o más.</p></div>' +
     '<div class="card"><div style="font-size:52px;font-weight:700;color:var(--ok);line-height:1">' + r.enPlazo.length + '</div><span style="font-size:19px">observaciones pendientes' + (r.enPlazo.length ? ' (dentro del plazo)' : '') + '</span><p class="meta" style="color:var(--navy)">' + r.cerradas + (r.cerradas === 1 ? ' observación cerrada y validada' : ' observaciones cerradas y validadas') + (r.ultimaValidacion ? '<br>Última validación · ' + esc(fDT(r.ultimaValidacion)) : '') + '</p></div>' +
     '<div class="box info"><b class="t">Control de liquidación</b><p>La habilitación por calidad no sustituye las demás aprobaciones administrativas.</p></div>' +
-    '<button class="btn sec" data-act="verODM" data-odm="' + esc(odm) + '" data-todas="1">Ver historial de la ODM</button>';
+    '<button class="btn sec" data-act="verODM" data-odm="' + esc(odm) + '" data-todas="1">Ver historial de la ODM</button><button class="btn sec" data-go="#liquidacion">Ver todas las ODM</button>';
 }
 
 async function vReportes() {
@@ -725,7 +834,9 @@ async function vReportes() {
     (venc ? '<div class="bar bad">' + venc + (venc === 1 ? ' vencida · Incluida' : ' vencidas · Incluidas') + ' en las ' + pend + ' pendientes</div>' : '') +
     barras(arr.length + (arr.length === 1 ? ' observación' : ' observaciones') + ' por distrito', arr, (o) => o.distrito || 'Sin distrito') +
     barras('Por contratista', arr, (o) => o.empresa || 'Sin contratista') +
-    '<button class="btn sec" data-act="exportar">Exportar reporte (Excel)</button>' +
+    '<button class="btn pri" data-act="enviarmeExcel">Enviarme el Excel por correo</button>' +
+    '<button class="btn sec" data-act="exportar">Descargar Excel en este equipo</button>' +
+    '<div class="box info"><b class="t">Excel de obras y observaciones</b><p>Trae dos hojas: <b>Obras</b> (cada ODM con sus totales y si está habilitada o bloqueada para la liquidación parcial) y <b>Observaciones</b> (todas, incluidas las validadas). También te llega automáticamente por correo.</p></div>' +
     '<p class="meta" style="font-size:14px">Indicadores para ejecución y liquidación de obras.</p>';
 }
 function barras(titulo, arr, clave) {
@@ -744,7 +855,7 @@ function vInicioCon(todas) {
   return cabecera('Contratista · ' + S.user.empresa, 'Tus observaciones', 'Atiende los hallazgos y sustenta cada corrección.') +
     bannerCola() + bannerInstalar() +
     '<div class="kpis"><button class="kpi" data-act="filtro" data-e="abiertas"><b>' + atender.length + '</b><span>Por atender</span></button><button class="kpi" data-act="filtro" data-e="validacion"><b>' + enVal.length + '</b><span>En validación</span></button></div>' +
-    (atender.length ? atender.map((o) => tarjetaObs(o) + '<button class="btn cta" data-go="#descargo/' + esc(o.id) + '">' + (vis(o) === 'rechazada' ? 'Volver a registrar descargo' : 'Registrar descargo') + '</button>').join('') : '<div class="empty">No tienes observaciones por atender.</div>') +
+    (atender.length ? agrupar(atender).map((gr) => tarjetaGrupo(gr, (id, n, o) => '<button class="btn cta" data-go="#descargo/' + esc(id) + '">' + (n > 1 ? 'Registrar descargo de las ' + n : (vis(o) === 'rechazada' ? 'Volver a registrar descargo' : 'Registrar descargo')) + '</button>')).join('') : '<div class="empty">No tienes observaciones por atender.</div>') +
     '<button class="btn sec" data-go="#historial">Consultar historial</button>' +
     '<div class="box info"><b class="t">Cierre por el inspector</b><p>Enviar un descargo no cierra la observación. Debe ser revisado y validado.</p></div>';
 }
@@ -753,25 +864,37 @@ async function vDescargo(id) {
   if (!id) {
     const todas = await cargarObs();
     const atender = todas.filter(porAtender).sort((a, b) => new Date(a.fechaLimite) - new Date(b.fechaLimite));
-    return cabecera('Descargo', 'Elige la observación', 'Selecciona el hallazgo que ya corregiste.') + lista(atender, 'No tienes observaciones por atender.');
+    return cabecera('Descargo', 'Elige la observación', 'Selecciona el hallazgo que ya corregiste.') +
+      (atender.length ? agrupar(atender).map((gr) => tarjetaGrupo(gr, (gid, n) => '<button class="btn cta" data-go="#descargo/' + esc(gid) + '">' + (n > 1 ? 'Registrar descargo de las ' + n : 'Registrar descargo') + '</button>')).join('') : '<div class="empty">No tienes observaciones por atender.</div>');
   }
-  const d = await cargarDetalle(id, !S.des || S.des.id !== id);
-  const o = d.obs;
-  if (!porAtender(o)) return cabecera('Descargo', 'Esta observación no espera descargo', 'Estado actual: ' + esc(o.estado) + '.') + '<button class="btn sec" data-go="#obs/' + esc(id) + '">Ver observación</button>';
-  if (!S.des || S.des.id !== id) S.des = { id: id, clienteId: uid(), comentario: '', foto: null, adjunto: null };
-  const x = S.des;
-  return cabecera('Descargo · ' + o.id, 'Sustenta la corrección', 'ODM ' + esc(o.odm) + ' · ' + esc(o.empresa)) +
-    (vis(o) === 'vencida' ? '<div class="bar bad">El plazo venció el ' + esc(fDT(o.fechaLimite)) + '. El descargo quedará como fuera de plazo.</div>' : '') +
-    '<div class="box warn"><b class="t">Mismo ángulo y encuadre</b><p>Toma la foto después de corregir el hallazgo, desde el mismo punto de la foto original.</p></div>' +
-    bloqueFoto('Antes · Inspector', o.fotoId, o.fechaFoto) +
-    (x.foto ? '<div class="card"><b>Después · ' + esc(fDTy(x.fechaFoto)) + '</b><div class="photo"><img src="' + x.foto + '" alt="Foto del descargo"></div></div>' : '') +
-    '<button class="btn ' + (x.foto ? 'sec' : 'cta') + '" data-act="fotoDes">' + ic('camera') + (x.foto ? ' Tomar otra foto' : ' Tomar foto del descargo') + '</button>' +
-    '<label class="f" for="x-com">Comentario del contratista *<textarea class="in-t" id="x-com" data-in="desCampo" placeholder="Ej. Se repuso el paño de concreto y se corrigió la fisura.">' + esc(x.comentario) + '</textarea></label>' +
+  if (!S.des || S.des.key !== id || !S.desItems) {
+    const g = await api('obtenerGrupo', id.indexOf('G-') === 0 ? { grupo: id } : { id: id });
+    S.desItems = g.items.filter((it) => porAtender(it.obs)).map((it) => it.obs);
+    if (!S.des || S.des.key !== id) S.des = { key: id, clienteId: uid(), items: {}, adjunto: null };
+  }
+  const items = S.desItems, x = S.des;
+  if (!items.length) return cabecera('Descargo', 'No hay observaciones por atender', 'Estas observaciones ya tienen descargo o están cerradas.') + '<button class="btn sec" data-go="#inicio">Volver al inicio</button>';
+  const o0 = items[0], n = items.length;
+  const listos = items.filter((o) => x.items[o.id] && x.items[o.id].foto).length;
+  const venc = items.filter((o) => vis(o) === 'vencida').length;
+  return cabecera('Descargo · ' + (n > 1 ? 'Inspección ' + (o0.grupoId || o0.id) : o0.id), 'Sustenta la corrección', 'ODM ' + esc(o0.odm) + ' · ' + esc(o0.empresa) + (n > 1 ? ' · ' + n + ' observaciones' : '')) +
+    (venc ? '<div class="bar bad">El plazo venció el ' + esc(fDT(o0.fechaLimite)) + '. Los descargos quedarán como fuera de plazo.</div>' : '') +
+    '<div class="box warn"><b class="t">Mismo ángulo y encuadre</b><p>Toma cada foto después de corregir el hallazgo, desde el mismo punto de la foto original. La cámara te muestra la foto anterior para guiarte.</p></div>' +
+    items.map((o, k) => {
+      const it = x.items[o.id] || {};
+      const b = estadoBarra(o);
+      return '<div class="card" style="gap:10px"><div class="bar ' + b.c + '">' + esc(b.t) + '</div><h3>' + (n > 1 ? (k + 1) + '. ' : '') + esc(o.tipo) + '</h3><div class="code">' + esc(o.id) + '</div><p class="meta" style="color:var(--navy)">' + esc(o.descripcion) + '</p>' +
+        '<div class="row2"><div><b style="font-size:14px">Antes</b><div class="photo" style="margin-top:4px">' + imgFoto(o.fotoId, 'Antes') + '</div></div>' +
+        '<div><b style="font-size:14px">Después</b><div class="photo" style="margin-top:4px">' + (it.foto ? '<img src="' + it.foto + '" alt="Después">' : '<span class="ph">Falta la foto</span>') + '</div></div></div>' +
+        (it.gps ? '<a class="code" href="' + esc(mapsPunto(it.gps.lat, it.gps.lng)) + '" target="_blank" rel="noopener">📍 Ver ubicación de esta foto</a>' : '') +
+        '<button class="btn ' + (it.foto ? 'sec' : 'cta') + '" data-act="fotoDes" data-id="' + esc(o.id) + '">' + ic('camera') + (it.foto ? ' Tomar otra foto' : ' Tomar foto del descargo') + '</button>' +
+        '<label class="f" for="c-' + esc(o.id) + '">Comentario del contratista *<textarea class="in-t" id="c-' + esc(o.id) + '" data-in="desCampo" data-id="' + esc(o.id) + '" placeholder="Ej. Se repuso el paño de concreto y se corrigió la fisura.">' + esc(it.comentario || '') + '</textarea></label></div>';
+    }).join('') +
     '<label class="f" for="x-adj">Adjunto adicional · Opcional<input class="in-t" id="x-adj" data-in="desAdj" type="file" accept="application/pdf,video/*,image/*"></label>' +
     (x.adjunto ? '<p class="meta" style="font-size:14px;margin-top:-8px">Adjunto: ' + esc(x.adjunto.nombre) + '</p>' : '<p class="meta" style="font-size:14px;margin-top:-8px">＋ Agregar PDF o video (máximo 10 MB)</p>') +
-    '<p class="meta" style="font-size:14px;margin:0">Fecha, hora y usuario se registran automáticamente.</p><div id="x-err2"></div>' +
-    '<button class="btn pri" data-act="enviarDes"' + (x.foto ? '' : ' disabled') + '>Enviar al inspector</button>' +
-    '<div class="box info"><b class="t">Después del envío</b><p>El estado cambiará a «En validación» y la observación continuará abierta.</p></div>';
+    '<p class="meta" style="font-size:14px;margin:0">Fecha, hora, usuario y ubicación se registran automáticamente.' + (n > 1 ? ' Puedes enviar ahora solo las que ya corregiste.' : '') + '</p><div id="x-err2"></div>' +
+    '<button class="btn pri" data-act="enviarDes"' + (listos ? '' : ' disabled') + '>' + (n > 1 ? 'Enviar ' + listos + ' de ' + n + ' descargos al inspector' : 'Enviar al inspector') + '</button>' +
+    '<div class="box info"><b class="t">Después del envío</b><p>El estado cambiará a «En validación» y la observación continuará abierta hasta que el inspector la valide.</p></div>';
 }
 
 async function vHistorial() {
@@ -916,79 +1039,130 @@ const ACT = {
   mias: (el) => { S.f.mias = el.dataset.v === '1'; render(); },
   hist: (el) => { S.hist = el.dataset.v; render(); },
   verODM: (el) => { S.f = { q: el.dataset.odm, distrito: '', estado: el.dataset.todas ? 'todas' : 'abiertas', empresa: '', mias: false }; go('#consulta'); },
-  nuevaObs: () => { if (!S.reg || S.reg.enviado) S.reg = null; go('#registrar'); },
+  nuevaObs: () => { S.reg = null; try { localStorage.removeItem('oq.borrador'); } catch (e) { /* nada */ } go('#registrar'); },
   cambiarODM: () => { S.reg.odm = null; S.reg.manual = false; S.reg.direccion = undefined; render(); setTimeout(() => { const i = $('#r-odm'); if (i) i.focus(); }, 30); },
   elegirODM: (el) => { const o = S.sugg[+el.dataset.i]; S.reg.odm = o; S.reg.manual = false; S.reg.empresa = o.empresa; S.reg.direccion = undefined; render(); },
   odmManual: () => { S.reg.manual = true; S.reg.odm = null; S.reg.odmManual = S.reg.q || ''; S.reg.direccion = undefined; render(); },
-  guardarBorrador: () => { guardarLS('oq.borrador', Object.assign({}, S.reg, { foto: null })); toast('Borrador guardado en este celular.'); },
+  guardarBorrador: () => { const r = S.reg; guardarLS('oq.borrador', { clienteId: r.clienteId, odm: r.odm, manual: r.manual, odmManual: r.odmManual, empresa: r.empresa, distrito: r.distrito, items: [], cur: Object.assign(nuevoItem(), { tipo: r.cur.tipo, descripcion: r.cur.descripcion, comentario: r.cur.comentario }) }); toast('Borrador guardado en este celular (sin fotos).'); },
+  quitarItem: (el) => { S.reg.items.splice(+el.dataset.i, 1); render(); },
   continuarReg: () => {
-    const r = S.reg;
+    const r = S.reg, c = r.cur;
     const falta = [];
     if (r.manual) { if (!(r.odmManual || '').trim()) falta.push('N° de ODM'); if (!r.empresa) falta.push('contratista'); }
     else if (!r.odm) falta.push('ODM (búscala y selecciónala de la lista)');
-    if (!r.tipo) falta.push('tipo de observación');
-    if (!(r.descripcion || '').trim()) falta.push('descripción');
+    if (!c.tipo) falta.push('tipo de observación');
+    if (!(c.descripcion || '').trim()) falta.push('descripción');
     if (falta.length) return errEn('#r-err', 'Completa: ' + falta.join(', ') + '.');
     go('#registrar2');
   },
-  ubicManual: () => { S.reg.manualUbic = true; render(); setTimeout(() => { const i = $('#r-dir'); if (i) i.focus(); }, 30); },
-  usarGPS: () => { S.reg.manualUbic = false; buscarGPS(); },
+  terminarSinOtra: () => { S.reg.cur = nuevoItem(); ACT.registrarObs(); },
+  agregarOtra: () => {
+    const r = S.reg, c = r.cur;
+    if (!c.foto) return errEn('#r2-err', 'Toma la foto de esta observación antes de añadir otra.');
+    r.items.push(c);
+    r.cur = nuevoItem();
+    toast('Observación ' + r.items.length + ' agregada. Describe la siguiente.');
+    go('#registrar');
+  },
+  ubicManual: () => { S.reg.cur.manualUbic = true; render(); setTimeout(() => { const i = $('#r-dir'); if (i) i.focus(); }, 30); },
+  usarGPS: () => { S.reg.cur.manualUbic = false; buscarGPS(); },
   fotoReg: async () => {
-    const r = S.reg;
+    const r = S.reg, c = r.cur;
     const shot = await abrirCamara({ titulo: 'Foto de la observación' });
     if (!shot) return;
-    if (!r.gps && !r.manualUbic) await buscarGPS(true);
+    if (!c.manualUbic) { carga(true); const g = await gps(8000); carga(false); if (g) c.gps = g; }
     const odm = r.manual ? r.odmManual : r.odm.odm, emp = r.manual ? r.empresa : r.odm.empresa;
-    r.fechaFoto = shot.fecha.toISOString();
-    r.foto = sellarFoto(shot, [fNum(r.fechaFoto), corto(r.direccion || (r.gps ? r.gps.lat + ', ' + r.gps.lng : 'Sin GPS'), 46), 'ODM ' + odm + ' · ' + emp]);
+    c.fechaFoto = shot.fecha.toISOString();
+    c.foto = sellarFoto(shot, [fNum(c.fechaFoto), corto(r.direccion || (c.gps ? c.gps.lat + ', ' + c.gps.lng : 'Sin GPS'), 46), 'ODM ' + odm + ' · ' + emp]);
     if (!shot.vivo && shot.modificado && Date.now() - shot.modificado.getTime() > 2 * 3600e3) toast('Atención: la foto parece antigua. Debe tomarse en el momento, en campo.', 6000);
     render();
   },
   registrarObs: async () => {
-    const r = S.reg;
+    const r = S.reg, c = r.cur;
+    const lista = r.items.slice();
+    if (c.foto && c.tipo && (c.descripcion || '').trim()) lista.push(c);
+    if (!lista.length) return errEn('#r2-err', 'Toma la foto de la observación.');
+    if (!(r.direccion || '').trim()) return errEn('#r2-err', 'Completa la dirección de la obra.');
     const datos = {
-      clienteId: r.clienteId, odm: r.manual ? r.odmManual.trim() : r.odm.odm, tipo: r.tipo, descripcion: r.descripcion.trim(), comentario: (r.comentario || '').trim(),
-      direccion: (r.direccion || '').trim(), lat: r.gps && !r.manualUbic ? r.gps.lat : null, lng: r.gps && !r.manualUbic ? r.gps.lng : null,
-      fechaFoto: r.fechaFoto, foto: r.foto, empresa: r.manual ? r.empresa : undefined, distrito: r.manual ? r.distrito : undefined
+      clienteId: r.clienteId, odm: r.manual ? r.odmManual.trim() : r.odm.odm, direccion: (r.direccion || '').trim(),
+      empresa: r.manual ? r.empresa : undefined, distrito: r.manual ? r.distrito : undefined,
+      items: lista.map((it) => ({ tipo: it.tipo, descripcion: it.descripcion.trim(), comentario: (it.comentario || '').trim(), foto: it.foto, fechaFoto: it.fechaFoto,
+        lat: it.gps && !it.manualUbic ? it.gps.lat : null, lng: it.gps && !it.manualUbic ? it.gps.lng : null }))
     };
     try {
-      const o = await conCarga(() => api('registrarObservacion', datos));
-      S.ultimo = { obs: o }; S.reg = null; try { localStorage.removeItem('oq.borrador'); } catch (e) { /* nada */ }
-      invalidarObs(); go('#registrada/' + o.id);
+      const res = await conCarga(() => api('registrarInspeccion', datos));
+      S.ultimo = { res: res }; S.reg = null; try { localStorage.removeItem('oq.borrador'); } catch (e) { /* nada */ }
+      invalidarObs(); go('#registrada/' + res.grupoId);
     } catch (e) {
       if (!e.offline) return errEn('#r2-err', e.message);
       try {
-        await Cola.poner({ clienteId: r.clienteId, accion: 'registrarObservacion', datos: datos, creado: new Date().toISOString(), titulo: 'Observación ODM ' + datos.odm });
-        S.ultimo = { local: true, odm: datos.odm, descripcion: datos.descripcion, fecha: r.fechaFoto }; S.reg = null;
+        await Cola.poner({ clienteId: r.clienteId, accion: 'registrarInspeccion', datos: datos, creado: new Date().toISOString(), titulo: lista.length + ' observación(es) ODM ' + datos.odm });
+        S.ultimo = { local: true, odm: datos.odm, descripcion: datos.items[0].descripcion, fecha: datos.items[0].fechaFoto, cantidad: lista.length }; S.reg = null;
         try { localStorage.removeItem('oq.borrador'); } catch (er) { /* nada */ }
         await contarCola(); go('#registrada/local');
       } catch (er) { errEn('#r2-err', 'Sin conexión y no se pudo guardar en el celular. Inténtalo cuando tengas internet.'); }
     }
   },
   sincronizar: () => sincronizarCola(true),
-  fotoDes: async () => {
-    const o = S.det.obs, x = S.des;
-    const shot = await abrirCamara({ titulo: 'Foto del descargo', ref: fotoUrl(o.fotoId) });
+  fotoDes: async (el) => {
+    const o = S.desItems.find((x) => x.id === el.dataset.id); if (!o) return;
+    const it = S.des.items[o.id] || (S.des.items[o.id] = { comentario: '' });
+    const shot = await abrirCamara({ titulo: 'Foto del descargo · ' + o.id, ref: fotoUrl(o.fotoId) });
     if (!shot) return;
-    x.fechaFoto = shot.fecha.toISOString();
-    x.foto = sellarFoto(shot, [fNum(x.fechaFoto), corto(o.direccion || o.distrito || 'ODM ' + o.odm, 46), 'DESCARGO · ODM ' + o.odm]);
+    carga(true); const g = await gps(8000); carga(false);
+    if (g) it.gps = g;
+    it.fechaFoto = shot.fecha.toISOString();
+    it.foto = sellarFoto(shot, [fNum(it.fechaFoto), corto(o.direccion || o.distrito || 'ODM ' + o.odm, 46), 'DESCARGO · ' + o.id]);
     if (!shot.vivo && shot.modificado && Date.now() - shot.modificado.getTime() > 2 * 3600e3) toast('Atención: la foto parece antigua. Debe tomarse después de la corrección.', 6000);
     render();
   },
   enviarDes: async () => {
     const x = S.des;
-    if (!(x.comentario || '').trim()) return errEn('#x-err2', 'Escribe el comentario del contratista.');
-    const datos = { clienteId: x.clienteId, id: x.id, comentario: x.comentario.trim(), foto: x.foto, fechaFoto: x.fechaFoto, adjunto: x.adjunto };
+    const listos = S.desItems.filter((o) => x.items[o.id] && x.items[o.id].foto);
+    if (!listos.length) return errEn('#x-err2', 'Toma al menos una foto del descargo.');
+    const sinCom = listos.filter((o) => !(x.items[o.id].comentario || '').trim());
+    if (sinCom.length) return errEn('#x-err2', 'Escribe el comentario de: ' + sinCom.map((o) => o.id).join(', ') + '.');
+    const datos = {
+      adjunto: x.adjunto,
+      items: listos.map((o) => { const it = x.items[o.id]; return { clienteId: x.clienteId + ':' + o.id, id: o.id, comentario: it.comentario.trim(), foto: it.foto, fechaFoto: it.fechaFoto, lat: it.gps ? it.gps.lat : null, lng: it.gps ? it.gps.lng : null }; })
+    };
+    const destino = '#obs/' + listos[0].id;
     try {
-      await conCarga(() => api('registrarDescargo', datos));
-      S.des = null; S.det = null; invalidarObs(); toast('Descargo enviado. El inspector recibió el aviso.'); go('#obs/' + datos.id);
+      await conCarga(() => api('registrarDescargos', datos));
+      S.des = null; S.desItems = null; S.det = null; invalidarObs();
+      toast(listos.length > 1 ? listos.length + ' descargos enviados. El inspector recibió el aviso.' : 'Descargo enviado. El inspector recibió el aviso.');
+      go(destino);
     } catch (e) {
       if (!e.offline) return errEn('#x-err2', e.message);
       try {
-        await Cola.poner({ clienteId: x.clienteId, accion: 'registrarDescargo', datos: datos, creado: new Date().toISOString(), titulo: 'Descargo ' + x.id });
-        S.des = null; await contarCola(); toast('Sin conexión: el descargo se guardó en el celular y se enviará al volver el internet.', 6000); go('#inicio');
+        await Cola.poner({ clienteId: x.clienteId, accion: 'registrarDescargos', datos: datos, creado: new Date().toISOString(), titulo: listos.length + ' descargo(s) ODM ' + listos[0].odm });
+        S.des = null; S.desItems = null; await contarCola(); toast('Sin conexión: los descargos se guardaron en el celular y se enviarán al volver el internet.', 6000); go('#inicio');
       } catch (er) { errEn('#x-err2', 'Sin conexión y no se pudo guardar en el celular.'); }
     }
+  },
+  decidir: (el) => { S.val.dec[el.dataset.id].accion = el.dataset.v; render(); },
+  guardarRevision: async () => {
+    const items = S.valItems, v = S.val;
+    const decs = items.map((it) => { const d = v.dec[it.obs.id]; return { id: it.obs.id, accion: d.accion, motivo: (d.motivo || '').trim(), indicaciones: (d.indicaciones || '').trim() }; });
+    const val = decs.filter((d) => d.accion === 'validar'), rech = decs.filter((d) => d.accion === 'rechazar');
+    const falt = rech.filter((d) => !d.motivo || !d.indicaciones);
+    if (falt.length) return errEn('#v-err', 'Completa el motivo y las indicaciones de: ' + falt.map((d) => d.id).join(', ') + '.');
+    if (val.length) {
+      if (!(v.comun || '').trim()) return errEn('#v-err', 'Escribe el comentario del inspector para las observaciones validadas.');
+      if (!$('#v-ang').checked) return errEn('#v-err', 'Confirma que la evidencia validada corresponde al mismo ángulo y encuadre.');
+      val.forEach((d) => { d.comentario = v.comun.trim(); d.mismoAngulo = true; });
+    }
+    try {
+      await conCarga(() => api('revisarVarios', { decisiones: decs }));
+      invalidarObs(); S.det = null; S.val = null;
+      if (decs.length === 1 && val.length) return go('#cerrada/' + decs[0].id);
+      toast('Revisión guardada: ' + val.length + ' validada' + (val.length === 1 ? '' : 's') + ' y ' + rech.length + ' rechazada' + (rech.length === 1 ? '' : 's') + '. La contratista recibió el correo.', 6000);
+      go(decs.length === 1 ? '#obs/' + decs[0].id : '#descargos');
+    } catch (e) { errEn('#v-err', e.message); }
+  },
+  enviarmeExcel: async () => {
+    try { const r = await conCarga(() => api('enviarmeExcel')); toast('Listo. Te enviamos el Excel a ' + r.correo + '.', 6000); }
+    catch (e) { toast(e.message, 6000); }
   },
   exportar: async () => {
     try {
@@ -997,8 +1171,10 @@ const ACT = {
       const p = S.rep;
       const arr = todas.filter((o) => (!p.periodo || (o.fechaRegistro || '').slice(0, 7) === p.periodo) && (!p.empresa || o.empresa === p.empresa));
       const txt = { pendiente: 'Pendiente', vencida: 'Vencida', descargo: 'En validación', rechazada: 'Rechazada', validada: 'Cerrada' };
-      const filas = arr.map((o) => ({ 'Observación': o.id, 'ODM': o.odm, 'Estado': txt[vis(o)], 'Contratista': o.empresa, 'Distrito': o.distrito, 'Dirección': o.direccion, 'Tipo': o.tipo, 'Descripción': o.descripcion, 'Inspector': o.inspectorNombre, 'Registrada': fNum(o.fechaRegistro), 'Fecha límite': fNum(o.fechaLimite), 'Cerrada': o.fechaCierre ? fNum(o.fechaCierre) : '', 'Latitud': o.lat || '', 'Longitud': o.lng || '' }));
+      const filas = arr.map((o) => ({ 'Observación': o.id, 'Inspección': o.grupoId || o.id, 'ODM': o.odm, 'Estado': txt[vis(o)], 'Contratista': o.empresa, 'Distrito': o.distrito, 'Dirección': o.direccion, 'Tipo': o.tipo, 'Descripción': o.descripcion, 'Inspector': o.inspectorNombre, 'Registrada': fNum(o.fechaRegistro), 'Fecha límite': fNum(o.fechaLimite), 'Cerrada': o.fechaCierre ? fNum(o.fechaCierre) : '', 'Ubicación de la foto': o.lat && o.lng ? mapsPunto(o.lat, o.lng) : '' }));
       const XLSX = window.XLSX; const wb = XLSX.utils.book_new(); const ws = XLSX.utils.json_to_sheet(filas);
+      const obras = estadoODMs(arr).map((e) => ({ 'ODM': e.odm, 'Contratista': e.empresa, 'Distrito': e.distrito, 'Cliente': e.cliente, 'Observaciones': e.total, 'Abiertas': e.abiertas, 'Validadas': e.cerradas, 'Liquidación parcial': e.estado === 'bloqueada' ? 'BLOQUEADA' : 'HABILITADA', 'Detalle': e.estado === 'bloqueada' ? e.bloquean + ' con ' + CFG.PLAZO_DIAS + '+ días' : (e.abiertas ? e.abiertas + ' abiertas en plazo' : 'Todas cerradas') }));
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(obras), 'Obras');
       XLSX.utils.book_append_sheet(wb, ws, 'Observaciones');
       XLSX.writeFile(wb, 'OBRAS_Q_reporte_' + new Date().toISOString().slice(0, 10) + '.xlsx');
     } catch (e) { toast(e.message); }
@@ -1032,11 +1208,12 @@ const ACT = {
 };
 
 async function buscarGPS(silencioso) {
-  const r = S.reg; if (!r) return;
-  r.gpsBuscando = true; if (!silencioso) render();
+  const r = S.reg; if (!r || !r.cur) return;
+  const c = r.cur;
+  c.gpsBuscando = true; if (!silencioso) render();
   const g = await gps(10000);
-  r.gpsBuscando = false;
-  if (g) r.gps = g;
+  c.gpsBuscando = false;
+  if (g) c.gps = g;
   if (location.hash.indexOf('#registrar2') === 0 && !silencioso) render();
 }
 
@@ -1115,7 +1292,11 @@ const FORM = {
 
 let tBuscar;
 const IN = {
-  regCampo: (el) => { S.reg[el.dataset.k] = el.value; if (el.dataset.k === 'direccion') { const b = document.querySelector('[data-act=registrarObs]'); if (b) b.disabled = !(S.reg.foto && el.value.trim()); } },
+  regCampo: (el) => {
+    const k = el.dataset.k;
+    if (k.indexOf('cur.') === 0) S.reg.cur[k.slice(4)] = el.value; else S.reg[k] = el.value;
+    if (k === 'direccion') { const b = document.querySelector('[data-act=registrarObs]'); if (b) b.disabled = !((S.reg.cur.foto || S.reg.items.length) && el.value.trim()); }
+  },
   buscarODM: (el) => {
     S.reg.q = el.value;
     clearTimeout(tBuscar);
@@ -1142,7 +1323,25 @@ const IN = {
   qDes: (el) => { S.qDes = el.value; const q = norm(el.value); const arr = (S.obs || []).filter((o) => vis(o) === 'descargo' && (!q || norm(o.odm + ' ' + o.empresa + ' ' + o.id).indexOf(q) >= 0)); $('#res-des').innerHTML = listaDescargos(arr); },
   qSol: (el) => { S.qSol = el.value; clearTimeout(tBuscar); tBuscar = setTimeout(render, 400); },
   qUsu: (el) => { S.qUsu = el.value; clearTimeout(tBuscar); tBuscar = setTimeout(render, 400); },
-  desCampo: (el) => { S.des.comentario = el.value; },
+  desCampo: (el) => { const id = el.dataset.id; (S.des.items[id] = S.des.items[id] || { comentario: '' }).comentario = el.value; },
+  valCampo: (el) => { S.val.dec[el.dataset.id][el.dataset.k] = el.value; },
+  valComun: (el) => { S.val.comun = el.value; },
+  liqQ: (el) => {
+    S.qLiq = el.value;
+    const fil = filtrarLiq(S.liqLista || [], el.value);
+    $('#liq-res').innerHTML = fil.length ? fil.map(tarjetaLiq).join('') : '<div class="empty">Ninguna ODM con observaciones coincide.</div>';
+    clearTimeout(tBuscar);
+    const q = el.value.trim(), cat = $('#liq-cat');
+    if (q.length < 3) { cat.innerHTML = ''; return; }
+    tBuscar = setTimeout(async () => {
+      try {
+        const conObs = {}; (S.liqLista || []).forEach((e) => { conObs[e.odm] = true; });
+        const res = (await api('buscarODM', { q: q })).filter((o) => !conObs[o.odm]);
+        if (S.qLiq !== el.value) return;
+        cat.innerHTML = res.length ? '<h2>Otras ODM del catálogo</h2>' + res.map((o) => tarjetaLiq({ odm: o.odm, empresa: o.empresa, distrito: o.distrito, cliente: o.cliente, total: 0, abiertas: 0, bloquean: 0, cerradas: 0, estado: 'habilitada' })).join('') : '';
+      } catch (e) { cat.innerHTML = ''; }
+    }, 400);
+  },
   desAdj: async (el) => {
     const f = el.files[0]; if (!f) { S.des.adjunto = null; return; }
     if (f.size > 10 * 1024 * 1024) { el.value = ''; return toast('El archivo pesa más de 10 MB. Usa uno más liviano.'); }
